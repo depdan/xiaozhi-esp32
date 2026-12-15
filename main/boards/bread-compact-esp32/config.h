@@ -4,10 +4,10 @@
 #include <driver/gpio.h>
 
 #define AUDIO_INPUT_SAMPLE_RATE  16000
-#define AUDIO_OUTPUT_SAMPLE_RATE 24000
+#define AUDIO_OUTPUT_SAMPLE_RATE 16000
 
-// 如果使用 Duplex I2S 模式，请注释下面一行
-#define AUDIO_I2S_METHOD_SIMPLEX
+// Duplex I2S Mode (BCLK & WS/LRC digabung — sesuai pin solderan kamu!)
+// #define AUDIO_I2S_METHOD_SIMPLEX
 
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
 
@@ -21,23 +21,24 @@
 
 #else
 
-#define AUDIO_I2S_GPIO_WS GPIO_NUM_4
-#define AUDIO_I2S_GPIO_BCLK GPIO_NUM_5
-#define AUDIO_I2S_GPIO_DIN  GPIO_NUM_6
-#define AUDIO_I2S_GPIO_DOUT GPIO_NUM_7
+#define AUDIO_I2S_GPIO_WS   GPIO_NUM_25  // LRC Ampli + WS Mic
+#define AUDIO_I2S_GPIO_BCLK GPIO_NUM_26  // BCLK Ampli + SCK Mic
+#define AUDIO_I2S_GPIO_DIN  GPIO_NUM_33  // SD Mic INMP441
+#define AUDIO_I2S_GPIO_DOUT GPIO_NUM_27  // DIN Speaker MAX98357A
 
 #endif
 
 #define BOOT_BUTTON_GPIO        GPIO_NUM_0
-#define TOUCH_BUTTON_GPIO       GPIO_NUM_5
-#define ASR_BUTTON_GPIO         GPIO_NUM_19
+#define TOUCH_BUTTON_GPIO       GPIO_NUM_NC
+#define ASR_BUTTON_GPIO         GPIO_NUM_NC
 #define BUILTIN_LED_GPIO        GPIO_NUM_2
 
 #define ML307_RX_PIN            GPIO_NUM_16
 #define ML307_TX_PIN            GPIO_NUM_17
 
-#define DISPLAY_SDA_PIN GPIO_NUM_4
-#define DISPLAY_SCL_PIN GPIO_NUM_15
+// OLED SSD1306 128x64 I2C (sesuai pin solderan kamu!)
+#define DISPLAY_SDA_PIN GPIO_NUM_21
+#define DISPLAY_SCL_PIN GPIO_NUM_22
 #define DISPLAY_WIDTH   128
 
 #if CONFIG_OLED_SSD1306_128X32
@@ -51,8 +52,7 @@
 #define DISPLAY_MIRROR_X true
 #define DISPLAY_MIRROR_Y true
 
-
-// A MCP Test: Control a lamp
-#define LAMP_GPIO GPIO_NUM_18
+// A MCP Test: Control a lamp (dipindah ke GPIO 4 agar tidak bentrok dengan IR GPIO 18/19)
+#define LAMP_GPIO GPIO_NUM_4
 
 #endif // _BOARD_CONFIG_H_
