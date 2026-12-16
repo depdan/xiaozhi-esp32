@@ -14,17 +14,22 @@
 #include <esp_timer.h>
 #include <driver/i2c_master.h>
 #include <driver/rmt_tx.h>
+#include <driver/rmt_rx.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <freertos/queue.h>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <string>
 
 #define TAG "ESP32-XiaoZhi-SmartHub"
 #define SMARTHUB_IR_TX_GPIO GPIO_NUM_19
+#define SMARTHUB_IR_RX_GPIO GPIO_NUM_18
 #define SMARTHUB_LCD_ADDR   0x27
 
 // ==================== NATIVE ESP-IDF IR TRANSMITTER (GPIO 19, 38kHz) ====================
@@ -69,7 +74,7 @@ public:
         }
         rmt_carrier_config_t carrier_cfg = {};
         carrier_cfg.frequency_hz = 38000;
-        carrier_cfg.duty_cycle = 0.33f;
+        carrier_cfg.duty_cycle = 0.45f; // Perkuat daya pancar LED IR KY-005
         carrier_cfg.flags.polarity_active_low = false;
         rmt_apply_carrier(tx_chan_, &carrier_cfg);
 
@@ -83,7 +88,7 @@ public:
         ESP_LOGI(TAG, "SmartHub IR TX ready on GPIO %d", (int)gpio);
     }
 
-    void SendSamsung(uint32_t code, int repeats = 2) {
+    void SendSamsung(uint32_t code, int repeats = 3) {
         std::vector<rmt_symbol_word_t> seq;
         seq.reserve(34);
         seq.push_back(sym(4500, 4500));
@@ -94,11 +99,11 @@ public:
         seq.push_back(sym(560, 1000));
         for (int r = 0; r < repeats; ++r) {
             transmit(seq);
-            if (r + 1 < repeats) vTaskDelay(pdMS_TO_TICKS(45));
+            if (r + 1 < repeats) vTaskDelay(pdMS_TO_TICKS(40));
         }
     }
 
-    void SendNec(uint32_t code) {
+    void SendNec(uint32_t code, int repeats = 2) {
         std::vector<rmt_symbol_word_t> seq;
         seq.reserve(34);
         seq.push_back(sym(9000, 4500));
@@ -107,10 +112,13 @@ public:
             seq.push_back(sym(560, bit ? 1690 : 560));
         }
         seq.push_back(sym(560, 1000));
-        transmit(seq);
+        for (int r = 0; r < repeats; ++r) {
+            transmit(seq);
+            if (r + 1 < repeats) vTaskDelay(pdMS_TO_TICKS(40));
+        }
     }
 
-    // Sharp AC A705 (13-byte frame, 38kHz)
+    // Sharp AC A705 (13-byte frame, 38kHz, kirim 2x agar akurat)
     void SendSharpAc(bool power_on, int temp_c) {
         if (temp_c < 16) temp_c = 16;
         if (temp_c > 30) temp_c = 30;
@@ -139,6 +147,60 @@ public:
         }
         seq.push_back(sym(435, 1000));
         transmit(seq);
+        vTaskDelay(pdMS_TO_TICKS(60));
+        transmit(seq);
+    }
+
+    // Tangkap sinyal remote IR fisik via KY-022 (GPIO 18) on-demand (0 RAM saat standby)
+    static bool IRAM_ATTR onIrRxDone(rmt_channel_handle_t, const rmt_rx_done_event_data_t* edata, void* user_ctx) {
+        auto q = static_cast<QueueHandle_t>(user_ctx);
+        BaseType_t woken = pdFALSE;
+        xQueueSendFromISR(q, edata, &woken);
+        return woken == pdTRUE;
+    }
+
+    std::string LearnIr(int timeout_ms = 4000) {
+        rmt_rx_channel_config_t rx_cfg = {};
+        rx_cfg.gpio_num = SMARTHUB_IR_RX_GPIO;
+        rx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
+        rx_cfg.resolution_hz = 1000000;
+        rx_cfg.mem_block_symbols = 64;
+        rmt_channel_handle_t rx_chan = nullptr;
+        if (rmt_new_rx_channel(&rx_cfg, &rx_chan) != ESP_OK) {
+            return "{\"success\":false,\"message\":\"RMT RX init failed\"}";
+        }
+        QueueHandle_t q = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
+        rmt_rx_event_callbacks_t cbs = {};
+        cbs.on_recv_done = onIrRxDone;
+        rmt_rx_register_event_callbacks(rx_chan, &cbs, q);
+        rmt_enable(rx_chan);
+
+        std::vector<rmt_symbol_word_t> raw(128);
+        rmt_receive_config_t recv_cfg = {};
+        recv_cfg.signal_range_min_ns = 1250;
+        recv_cfg.signal_range_max_ns = 12000000;
+        rmt_receive(rx_chan, raw.data(), raw.size() * sizeof(rmt_symbol_word_t), &recv_cfg);
+
+        rmt_rx_done_event_data_t rx_data = {};
+        std::string result = "{\"success\":false,\"message\":\"Timeout: arahkan remote ke KY-022 GPIO 18\"}";
+        if (xQueueReceive(q, &rx_data, pdMS_TO_TICKS(timeout_ms)) == pdTRUE && rx_data.num_symbols >= 33) {
+            uint32_t code = 0;
+            const auto* s = rx_data.received_symbols;
+            const char* proto = (s[0].duration0 > 7000) ? "NEC" : (s[0].duration0 > 3500 ? "SAMSUNG" : "RAW");
+            for (int i = 1; i <= 32 && i < (int)rx_data.num_symbols; ++i) {
+                code <<= 1;
+                if (s[i].duration1 > 1000) code |= 1U;
+            }
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"success\":true,\"protocol\":\"%s\",\"code\":\"0x%08lX\",\"pulses\":%u}",
+                     proto, (unsigned long)code, (unsigned)rx_data.num_symbols);
+            result = buf;
+        }
+
+        rmt_disable(rx_chan);
+        rmt_del_channel(rx_chan);
+        vQueueDelete(q);
+        return result;
     }
 };
 
@@ -400,6 +462,28 @@ private:
             PropertyList({ Property("power", kPropertyTypeBoolean) }),
             [this](const PropertyList& props) -> ReturnValue {
                 SetOledPower(props["power"].value<bool>());
+                return true;
+            });
+
+        mcp.AddTool("self.ir.learn", "Capture an IR remote signal using KY-022 receiver on GPIO 18 (4s timeout)",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                lcd_.Print("IR LEARN (4s)", "Tekan Remote...", true);
+                std::string res = ir_tx_.LearnIr(4000);
+                lcd_.Print("IR LEARN SELESAI", "Siap Dipakai", true);
+                return res;
+            });
+
+        mcp.AddTool("self.ir.send", "Send a custom 32-bit IR hex code (NEC or SAMSUNG)",
+            PropertyList({
+                Property("code", kPropertyTypeString, std::string("0xE0E040BF")),
+                Property("protocol", kPropertyTypeString, std::string("SAMSUNG"))
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                uint32_t code = static_cast<uint32_t>(strtoul(props["code"].value<std::string>().c_str(), nullptr, 0));
+                std::string proto = props["protocol"].value<std::string>();
+                if (proto == "NEC") ir_tx_.SendNec(code, 2);
+                else ir_tx_.SendSamsung(code, 3);
                 return true;
             });
     }
