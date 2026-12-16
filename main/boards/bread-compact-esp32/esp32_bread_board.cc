@@ -21,6 +21,7 @@
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
+#include <lwip/sockets.h>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -496,6 +497,95 @@ public:
         lcd_.Init(display_i2c_bus_);
         InitializeButtons();
         InitializeTools();
+    }
+
+    static void udpListenerTask(void* arg) {
+        auto* self = static_cast<CompactWifiBoard*>(arg);
+        int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+        if (sock < 0) { vTaskDelete(nullptr); return; }
+
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(8081);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+            close(sock);
+            vTaskDelete(nullptr);
+            return;
+        }
+
+        char rx[192];
+        char tx[224];
+        while (true) {
+            sockaddr_in from = {};
+            socklen_t from_len = sizeof(from);
+            int n = recvfrom(sock, rx, sizeof(rx) - 1, 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+            if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+            rx[n] = '\0';
+            std::string cmd(rx);
+
+            if (cmd.rfind("VOL:", 0) == 0) {
+                int v = std::atoi(cmd.c_str() + 4);
+                if (v < 0) v = 0;
+                if (v > 100) v = 100;
+                if (auto* c = self->GetAudioCodec()) c->SetOutputVolume(v);
+            } else if (cmd.rfind("OLED:", 0) == 0) {
+                bool on = cmd.rfind("OLED:ON", 0) == 0;
+                self->SetOledPower(on);
+                size_t c2 = cmd.find(':', 5);
+                if (c2 != std::string::npos && self->display_) {
+                    std::string expr = cmd.substr(c2 + 1);
+                    if (expr == "cozmo_robot") expr = "cool";
+                    else if (expr == "love") expr = "loving";
+                    else if (expr == "wink") expr = "winking";
+                    self->display_->SetEmotion(expr.c_str());
+                }
+            } else if (cmd.rfind("LCD:", 0) == 0) {
+                bool on = cmd.rfind("LCD:ON:", 0) == 0;
+                size_t p1 = cmd.find(':', 4);
+                size_t p2 = (p1 != std::string::npos) ? cmd.find(':', p1 + 1) : std::string::npos;
+                std::string l1 = (p1 != std::string::npos && p2 != std::string::npos) ? cmd.substr(p1 + 1, p2 - p1 - 1) : "SMARTHUB";
+                std::string l2 = (p2 != std::string::npos) ? cmd.substr(p2 + 1) : "";
+                self->lcd_.Print(l1, l2, on);
+            } else if (cmd.rfind("AC:", 0) == 0) {
+                bool on = cmd.rfind("AC:ON", 0) == 0;
+                size_t p1 = cmd.find(':', 3);
+                if (p1 != std::string::npos) self->ac_temp_ = std::atoi(cmd.c_str() + p1 + 1);
+                self->ac_power_ = on;
+                self->ir_tx_.SendSharpAc(on, self->ac_temp_);
+                self->lcd_.Print(on ? "AC SHARP ON" : "AC SHARP OFF", "Suhu: " + std::to_string(self->ac_temp_) + " C", true);
+            } else if (cmd.rfind("IR:", 0) == 0) {
+                size_t p1 = cmd.find(':', 3);
+                if (p1 != std::string::npos) {
+                    std::string proto = cmd.substr(3, p1 - 3);
+                    uint32_t code = static_cast<uint32_t>(strtoul(cmd.c_str() + p1 + 1, nullptr, 0));
+                    if (proto == "SHARP") {
+                        self->ac_power_ = !self->ac_power_;
+                        self->ir_tx_.SendSharpAc(self->ac_power_, self->ac_temp_);
+                    } else if (proto == "NEC") {
+                        self->ir_tx_.SendNec(code, 2);
+                    } else {
+                        self->ir_tx_.SendSamsung(code, 3);
+                    }
+                }
+            } else if (cmd == "VOICE:TRIGGER") {
+                Application::GetInstance().ToggleChatState();
+            }
+
+            int vol = self->GetAudioCodec() ? self->GetAudioCodec()->output_volume() : 70;
+            int len = snprintf(tx, sizeof(tx),
+                "{\"ok\":true,\"oled\":%s,\"ac_power\":%s,\"ac_temp\":%d,\"volume\":%d}",
+                self->oled_power_ ? "true" : "false",
+                self->ac_power_ ? "true" : "false",
+                self->ac_temp_,
+                vol);
+            sendto(sock, tx, len, 0, reinterpret_cast<sockaddr*>(&from), from_len);
+        }
+    }
+
+    virtual void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        xTaskCreate(udpListenerTask, "smarthub_udp", 2560, this, 4, nullptr);
     }
 
     virtual AudioCodec* GetAudioCodec() override {
