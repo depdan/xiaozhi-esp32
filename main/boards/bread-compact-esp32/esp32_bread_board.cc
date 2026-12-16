@@ -12,7 +12,6 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_timer.h>
-#include <esp_http_server.h>
 #include <driver/i2c_master.h>
 #include <driver/rmt_tx.h>
 #include <esp_lcd_panel_ops.h>
@@ -20,9 +19,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
-#include <cJSON.h>
 #include <cstring>
-#include <cstdlib>
 #include <vector>
 #include <string>
 
@@ -241,7 +238,6 @@ private:
 
     SmartHubIrTx ir_tx_;
     SmartHubLcd lcd_;
-    httpd_handle_t httpd_ = nullptr;
     bool oled_power_ = true;
     bool ac_power_ = false;
     int ac_temp_ = 24;
@@ -408,168 +404,6 @@ private:
             });
     }
 
-    // ==================== LOCAL HTTP API FOR SMARTHUB RUST ====================
-    static std::string readReqBody(httpd_req_t* req) {
-        std::string body;
-        if (req->content_len <= 0 || req->content_len > 2048) return body;
-        body.resize(req->content_len);
-        int ret = httpd_req_recv(req, body.data(), req->content_len);
-        if (ret <= 0) body.clear();
-        else body.resize(ret);
-        return body;
-    }
-
-    static esp_err_t sendJson(httpd_req_t* req, const char* json_str) {
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-        return httpd_resp_sendstr(req, json_str);
-    }
-
-    static esp_err_t httpStatus(httpd_req_t* req) {
-        auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
-        char buf[256];
-        snprintf(buf, sizeof(buf),
-                 "{\"online\":true,\"device\":\"ESP32-XiaoZhi-SmartHub\",\"oled\":%s,\"power\":%s,\"ir\":true,\"ac_power\":%s,\"ac_temp\":%d}",
-                 self->oled_power_ ? "true" : "false",
-                 self->oled_power_ ? "true" : "false",
-                 self->ac_power_ ? "true" : "false",
-                 self->ac_temp_);
-        return sendJson(req, buf);
-    }
-
-    static esp_err_t httpIrSend(httpd_req_t* req) {
-        auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
-        auto body = readReqBody(req);
-        cJSON* root = cJSON_Parse(body.c_str());
-        if (root) {
-            const char* code_s = cJSON_GetStringValue(cJSON_GetObjectItem(root, "code"));
-            const char* proto_s = cJSON_GetStringValue(cJSON_GetObjectItem(root, "protocol"));
-            uint32_t code = code_s ? static_cast<uint32_t>(strtoul(code_s, nullptr, 0)) : 0xE0E040BF;
-            std::string proto = proto_s ? proto_s : "SAMSUNG";
-            if (proto == "SHARP") {
-                self->ac_power_ = !self->ac_power_;
-                self->ir_tx_.SendSharpAc(self->ac_power_, self->ac_temp_);
-            } else if (proto == "NEC") {
-                self->ir_tx_.SendNec(code);
-            } else {
-                self->ir_tx_.SendSamsung(code, 2);
-            }
-            cJSON_Delete(root);
-        }
-        return sendJson(req, "{\"success\":true}");
-    }
-
-    static esp_err_t httpAcOn(httpd_req_t* req) {
-        auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
-        self->ac_power_ = true;
-        self->ir_tx_.SendSharpAc(true, self->ac_temp_);
-        self->lcd_.Print("AC SHARP ON", "Suhu: " + std::to_string(self->ac_temp_) + " C", true);
-        return sendJson(req, "{\"success\":true,\"power\":true}");
-    }
-
-    static esp_err_t httpAcOff(httpd_req_t* req) {
-        auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
-        self->ac_power_ = false;
-        self->ir_tx_.SendSharpAc(false, self->ac_temp_);
-        self->lcd_.Print("AC SHARP OFF", "Standby", true);
-        return sendJson(req, "{\"success\":true,\"power\":false}");
-    }
-
-    static const char* mapExpressionToXiaoZhi(const std::string& expr) {
-        if (expr == "happy") return "happy";
-        if (expr == "love") return "loving";
-        if (expr == "wink") return "winking";
-        if (expr == "angry") return "angry";
-        if (expr == "sleepy") return "sleepy";
-        if (expr == "surprised") return "surprised";
-        if (expr == "cozmo_robot" || expr == "cool") return "cool";
-        return "neutral";
-    }
-
-    static esp_err_t httpOledUpdate(httpd_req_t* req) {
-        auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
-        auto body = readReqBody(req);
-        cJSON* root = cJSON_Parse(body.c_str());
-        if (root) {
-            cJSON* pwr = cJSON_GetObjectItem(root, "power");
-            if (cJSON_IsBool(pwr)) self->SetOledPower(cJSON_IsTrue(pwr));
-
-            cJSON* inv = cJSON_GetObjectItem(root, "inverted");
-            if (cJSON_IsBool(inv) && self->panel_) {
-                esp_lcd_panel_invert_color(self->panel_, cJSON_IsTrue(inv));
-            }
-
-            const char* expr = cJSON_GetStringValue(cJSON_GetObjectItem(root, "expression"));
-            if (expr && self->display_) {
-                self->display_->SetEmotion(mapExpressionToXiaoZhi(expr));
-            }
-
-            const char* mode = cJSON_GetStringValue(cJSON_GetObjectItem(root, "screen_mode"));
-            const char* custom_txt = cJSON_GetStringValue(cJSON_GetObjectItem(root, "custom_text"));
-            if (self->display_ && custom_txt && custom_txt[0] != '\0' && (!mode || strcmp(mode, "custom_text") == 0)) {
-                self->display_->SetChatMessage("assistant", custom_txt);
-                self->display_->ShowNotification(custom_txt, 3500);
-            } else if (self->display_ && mode && strcmp(mode, "system_info") == 0) {
-                self->display_->SetStatus("SmartHub Ready");
-            }
-            cJSON_Delete(root);
-        }
-        return sendJson(req, "{\"success\":true}");
-    }
-
-    static esp_err_t httpLcdUpdate(httpd_req_t* req) {
-        auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
-        auto body = readReqBody(req);
-        cJSON* root = cJSON_Parse(body.c_str());
-        if (root) {
-            const char* l1 = cJSON_GetStringValue(cJSON_GetObjectItem(root, "line1"));
-            const char* l2 = cJSON_GetStringValue(cJSON_GetObjectItem(root, "line2"));
-            cJSON* pwr = cJSON_GetObjectItem(root, "power");
-            bool on = cJSON_IsBool(pwr) ? cJSON_IsTrue(pwr) : true;
-            self->lcd_.Print(l1 ? l1 : "SMARTHUB RUST", l2 ? l2 : "Kamar Deppp", on);
-            cJSON_Delete(root);
-        }
-        return sendJson(req, "{\"success\":true}");
-    }
-
-    static esp_err_t httpVoiceTrigger(httpd_req_t* req) {
-        Application::GetInstance().ToggleChatState();
-        return sendJson(req, "{\"success\":true,\"message\":\"XiaoZhi triggered\"}");
-    }
-
-    void StartSmartHubHttpServer() {
-        if (httpd_ != nullptr) return;
-        size_t free_heap = esp_get_free_heap_size();
-        ESP_LOGI(TAG, "Free heap before SmartHub HTTP: %u bytes", (unsigned)free_heap);
-        if (free_heap < 24000) {
-            ESP_LOGW(TAG, "Heap ketat (%u B), skip HTTP agar XiaoZhi lancar", (unsigned)free_heap);
-            return;
-        }
-        httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-        config.server_port = 80;
-        config.max_uri_handlers = 8;
-        config.max_open_sockets = 2;     // Hemat ~20KB RAM internal ESP32 biasa!
-        config.lru_purge_enable = true;
-        config.stack_size = 2560;
-        if (httpd_start(&httpd_, &config) != ESP_OK) {
-            ESP_LOGW(TAG, "SmartHub HTTP server failed to start");
-            return;
-        }
-        const httpd_uri_t routes[] = {
-            {"/status",        HTTP_GET,  httpStatus,       this},
-            {"/ir/send",       HTTP_POST, httpIrSend,       this},
-            {"/api/ac/on",     HTTP_GET,  httpAcOn,         this},
-            {"/api/ac/off",    HTTP_GET,  httpAcOff,        this},
-            {"/oled/update",   HTTP_POST, httpOledUpdate,   this},
-            {"/lcd/update",    HTTP_POST, httpLcdUpdate,    this},
-            {"/voice/trigger", HTTP_POST, httpVoiceTrigger, this},
-        };
-        for (const auto& r : routes) {
-            httpd_register_uri_handler(httpd_, &r);
-        }
-        ESP_LOGI(TAG, "SmartHub Local HTTP API active on port 80");
-    }
-
 public:
     CompactWifiBoard() : WifiBoard(), boot_button_(BOOT_BUTTON_GPIO), touch_button_(TOUCH_BUTTON_GPIO), asr_button_(ASR_BUTTON_GPIO) {
         InitializeDisplayI2c();
@@ -578,11 +412,6 @@ public:
         lcd_.Init(display_i2c_bus_);
         InitializeButtons();
         InitializeTools();
-    }
-
-    virtual void StartNetwork() override {
-        WifiBoard::StartNetwork();
-        StartSmartHubHttpServer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
