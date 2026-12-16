@@ -160,17 +160,18 @@ public:
         return woken == pdTRUE;
     }
 
-    std::string LearnIr(int timeout_ms = 4000) {
+    std::string LearnIr(int timeout_ms = 5000) {
+        gpio_set_pull_mode(SMARTHUB_IR_RX_GPIO, GPIO_PULLUP_ONLY);
         rmt_rx_channel_config_t rx_cfg = {};
         rx_cfg.gpio_num = SMARTHUB_IR_RX_GPIO;
         rx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
         rx_cfg.resolution_hz = 1000000;
-        rx_cfg.mem_block_symbols = 64;
+        rx_cfg.mem_block_symbols = 128; // Tangkap frame panjang (AC / TV / Lampu)
         rmt_channel_handle_t rx_chan = nullptr;
         if (rmt_new_rx_channel(&rx_cfg, &rx_chan) != ESP_OK) {
             return "{\"success\":false,\"message\":\"RMT RX init failed\"}";
         }
-        QueueHandle_t q = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
+        QueueHandle_t q = xQueueCreate(2, sizeof(rmt_rx_done_event_data_t));
         rmt_rx_event_callbacks_t cbs = {};
         cbs.on_recv_done = onIrRxDone;
         rmt_rx_register_event_callbacks(rx_chan, &cbs, q);
@@ -178,24 +179,48 @@ public:
 
         std::vector<rmt_symbol_word_t> raw(128);
         rmt_receive_config_t recv_cfg = {};
-        recv_cfg.signal_range_min_ns = 1250;
-        recv_cfg.signal_range_max_ns = 12000000;
-        rmt_receive(rx_chan, raw.data(), raw.size() * sizeof(rmt_symbol_word_t), &recv_cfg);
+        recv_cfg.signal_range_min_ns = 3000;     // Abaikan glitch noise < 3us
+        recv_cfg.signal_range_max_ns = 12000000; // Selesai frame jika idle > 12ms
 
-        rmt_rx_done_event_data_t rx_data = {};
         std::string result = "{\"success\":false,\"message\":\"Timeout: arahkan remote ke KY-022 GPIO 18\"}";
-        if (xQueueReceive(q, &rx_data, pdMS_TO_TICKS(timeout_ms)) == pdTRUE && rx_data.num_symbols >= 33) {
-            uint32_t code = 0;
-            const auto* s = rx_data.received_symbols;
-            const char* proto = (s[0].duration0 > 7000) ? "NEC" : (s[0].duration0 > 3500 ? "SAMSUNG" : "RAW");
-            for (int i = 1; i <= 32 && i < (int)rx_data.num_symbols; ++i) {
-                code <<= 1;
-                if (s[i].duration1 > 1000) code |= 1U;
+        int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+
+        while (esp_timer_get_time() < deadline) {
+            xQueueReset(q);
+            if (rmt_receive(rx_chan, raw.data(), raw.size() * sizeof(rmt_symbol_word_t), &recv_cfg) != ESP_OK) {
+                break;
             }
-            char buf[128];
-            snprintf(buf, sizeof(buf), "{\"success\":true,\"protocol\":\"%s\",\"code\":\"0x%08lX\",\"pulses\":%u}",
-                     proto, (unsigned long)code, (unsigned)rx_data.num_symbols);
-            result = buf;
+            int64_t rem_ms = (deadline - esp_timer_get_time()) / 1000LL;
+            if (rem_ms <= 0) break;
+
+            rmt_rx_done_event_data_t rx_data = {};
+            if (xQueueReceive(q, &rx_data, pdMS_TO_TICKS((uint32_t)rem_ms)) == pdTRUE) {
+                // Abaikan noise singkat (< 12 pulsa), lanjut tunggu sinyal remote asli!
+                if (rx_data.num_symbols < 12) {
+                    continue;
+                }
+                gpio_set_level(BUILTIN_LED_GPIO, 1);
+                const auto* s = rx_data.received_symbols;
+                const char* proto = (s[0].duration0 > 7000) ? "NEC"
+                                  : (s[0].duration0 > 3500) ? "SAMSUNG"
+                                  : "NEC";
+                uint32_t code = 0;
+                int bits = 0;
+                for (int i = 1; i < (int)rx_data.num_symbols && bits < 32; ++i) {
+                    uint32_t sp = s[i].duration1;
+                    if (sp == 0) break;
+                    code <<= 1;
+                    if (sp > 900) code |= 1U;
+                    bits++;
+                }
+                char buf[144];
+                snprintf(buf, sizeof(buf),
+                         "{\"success\":true,\"protocol\":\"%s\",\"code\":\"0x%08lX\",\"pulses\":%u}",
+                         proto, (unsigned long)code, (unsigned)rx_data.num_symbols);
+                result = buf;
+                gpio_set_level(BUILTIN_LED_GPIO, 0);
+                break;
+            }
         }
 
         rmt_disable(rx_chan);
@@ -554,6 +579,12 @@ public:
                 self->ac_power_ = on;
                 self->ir_tx_.SendSharpAc(on, self->ac_temp_);
                 self->lcd_.Print(on ? "AC SHARP ON" : "AC SHARP OFF", "Suhu: " + std::to_string(self->ac_temp_) + " C", true);
+            } else if (cmd == "IR:LEARN") {
+                self->lcd_.Print("IR LEARN (4s)", "Tekan Remote...", true);
+                std::string lres = self->ir_tx_.LearnIr(4000);
+                self->lcd_.Print("IR LEARN SELESAI", "Siap Dipakai", true);
+                sendto(sock, lres.c_str(), lres.size(), 0, reinterpret_cast<sockaddr*>(&from), from_len);
+                continue;
             } else if (cmd.rfind("IR:", 0) == 0) {
                 size_t p1 = cmd.find(':', 3);
                 if (p1 != std::string::npos) {
