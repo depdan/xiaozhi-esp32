@@ -10,6 +10,7 @@
 #include "display/oled_display.h"
 
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_http_server.h>
 #include <driver/i2c_master.h>
@@ -18,6 +19,7 @@
 #include <esp_lcd_panel_vendor.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <cJSON.h>
 #include <cstring>
 #include <cstdlib>
@@ -46,12 +48,14 @@ private:
 
     void transmit(const std::vector<rmt_symbol_word_t>& symbols) {
         if (!ready_ || symbols.empty()) return;
+        gpio_set_level(BUILTIN_LED_GPIO, 1); // Kedip LED biru tanda sinyal IR terpancar!
         rmt_transmit_config_t tx_cfg = {};
         tx_cfg.loop_count = 0;
         if (rmt_transmit(tx_chan_, copy_enc_, symbols.data(),
                          symbols.size() * sizeof(rmt_symbol_word_t), &tx_cfg) == ESP_OK) {
             rmt_tx_wait_all_done(tx_chan_, 500);
         }
+        gpio_set_level(BUILTIN_LED_GPIO, 0);
     }
 
 public:
@@ -60,8 +64,8 @@ public:
         chan_cfg.gpio_num = gpio;
         chan_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
         chan_cfg.resolution_hz = 1000000; // 1us per tick
-        chan_cfg.mem_block_symbols = 64;
-        chan_cfg.trans_queue_depth = 4;
+        chan_cfg.mem_block_symbols = 48;  // Hemat RAM internal
+        chan_cfg.trans_queue_depth = 1;
         if (rmt_new_tx_channel(&chan_cfg, &tx_chan_) != ESP_OK) {
             ESP_LOGE(TAG, "RMT TX channel init failed");
             return;
@@ -145,6 +149,7 @@ public:
 class SmartHubLcd {
 private:
     i2c_master_dev_handle_t dev_ = nullptr;
+    SemaphoreHandle_t mutex_ = nullptr;
     bool ready_ = false;
     uint8_t backlight_ = 0x08;
 
@@ -156,13 +161,14 @@ private:
 
     void pulseEnable(uint8_t data) {
         writeByte(data | 0x04);
-        esp_rom_delay_us(1);
+        esp_rom_delay_us(50);
         writeByte(data & ~0x04);
-        esp_rom_delay_us(45);
+        esp_rom_delay_us(100);
     }
 
     void write4Bits(uint8_t val) {
         writeByte(val);
+        esp_rom_delay_us(20);
         pulseEnable(val);
     }
 
@@ -173,44 +179,51 @@ private:
 
 public:
     void Init(i2c_master_bus_handle_t bus) {
-        if (i2c_master_probe(bus, SMARTHUB_LCD_ADDR, 50) != ESP_OK) {
+        if (i2c_master_probe(bus, SMARTHUB_LCD_ADDR, 100) != ESP_OK) {
             ESP_LOGW(TAG, "LCD 1602 not found at 0x27 (skipped)");
             return;
         }
         i2c_device_config_t cfg = {};
         cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
         cfg.device_address = SMARTHUB_LCD_ADDR;
-        cfg.scl_speed_hz = 100000;
+        cfg.scl_speed_hz = 50000; // 50kHz sangat stabil untuk PCF8574 + kabel jumper
         if (i2c_master_bus_add_device(bus, &cfg, &dev_) != ESP_OK) return;
+        mutex_ = xSemaphoreCreateMutex();
         ready_ = true;
 
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(60));
+        writeByte(0x00);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        // Sequence reset HD44780 4-bit resmi (3x 0x30 lalu 0x20)
         write4Bits(0x30); vTaskDelay(pdMS_TO_TICKS(5));
-        write4Bits(0x30); esp_rom_delay_us(150);
-        write4Bits(0x30);
-        write4Bits(0x20); // 4-bit mode
-        send(0x28, 0);    // 2 lines, 5x8
-        send(0x0C, 0);    // Display ON, cursor OFF
-        send(0x06, 0);    // Entry mode
-        send(0x01, 0);    // Clear
-        vTaskDelay(pdMS_TO_TICKS(2));
+        write4Bits(0x30); vTaskDelay(pdMS_TO_TICKS(5));
+        write4Bits(0x30); vTaskDelay(pdMS_TO_TICKS(2));
+        write4Bits(0x20); vTaskDelay(pdMS_TO_TICKS(2)); // Masuk 4-bit mode
+        send(0x28, 0);    vTaskDelay(pdMS_TO_TICKS(2)); // 2 lines, 5x8
+        send(0x08, 0);    vTaskDelay(pdMS_TO_TICKS(2)); // Display OFF
+        send(0x01, 0);    vTaskDelay(pdMS_TO_TICKS(5)); // Clear
+        send(0x06, 0);    vTaskDelay(pdMS_TO_TICKS(2)); // Entry mode
+        send(0x0C, 0);    vTaskDelay(pdMS_TO_TICKS(2)); // Display ON, cursor OFF
         Print("XIAOZHI SMARTHUB", "Ready - Kamar", true);
         ESP_LOGI(TAG, "LCD 1602 ready at 0x27");
     }
 
     void Print(const std::string& l1, const std::string& l2, bool power) {
         if (!ready_) return;
+        if (mutex_ && xSemaphoreTake(mutex_, pdMS_TO_TICKS(200)) != pdTRUE) return;
         backlight_ = power ? 0x08 : 0x00;
         send(0x01, 0);
-        vTaskDelay(pdMS_TO_TICKS(2));
+        vTaskDelay(pdMS_TO_TICKS(4));
         if (!power) {
             writeByte(0x00);
+            if (mutex_) xSemaphoreGive(mutex_);
             return;
         }
         send(0x80, 0);
         for (size_t i = 0; i < l1.size() && i < 16; ++i) send(static_cast<uint8_t>(l1[i]), 1);
         send(0xC0, 0);
         for (size_t i = 0; i < l2.size() && i < 16; ++i) send(static_cast<uint8_t>(l2[i]), 1);
+        if (mutex_) xSemaphoreGive(mutex_);
     }
 };
 
@@ -462,6 +475,17 @@ private:
         return sendJson(req, "{\"success\":true,\"power\":false}");
     }
 
+    static const char* mapExpressionToXiaoZhi(const std::string& expr) {
+        if (expr == "happy") return "happy";
+        if (expr == "love") return "loving";
+        if (expr == "wink") return "winking";
+        if (expr == "angry") return "angry";
+        if (expr == "sleepy") return "sleepy";
+        if (expr == "surprised") return "surprised";
+        if (expr == "cozmo_robot" || expr == "cool") return "cool";
+        return "neutral";
+    }
+
     static esp_err_t httpOledUpdate(httpd_req_t* req) {
         auto* self = static_cast<CompactWifiBoard*>(req->user_ctx);
         auto body = readReqBody(req);
@@ -469,6 +493,25 @@ private:
         if (root) {
             cJSON* pwr = cJSON_GetObjectItem(root, "power");
             if (cJSON_IsBool(pwr)) self->SetOledPower(cJSON_IsTrue(pwr));
+
+            cJSON* inv = cJSON_GetObjectItem(root, "inverted");
+            if (cJSON_IsBool(inv) && self->panel_) {
+                esp_lcd_panel_invert_color(self->panel_, cJSON_IsTrue(inv));
+            }
+
+            const char* expr = cJSON_GetStringValue(cJSON_GetObjectItem(root, "expression"));
+            if (expr && self->display_) {
+                self->display_->SetEmotion(mapExpressionToXiaoZhi(expr));
+            }
+
+            const char* mode = cJSON_GetStringValue(cJSON_GetObjectItem(root, "screen_mode"));
+            const char* custom_txt = cJSON_GetStringValue(cJSON_GetObjectItem(root, "custom_text"));
+            if (self->display_ && custom_txt && custom_txt[0] != '\0' && (!mode || strcmp(mode, "custom_text") == 0)) {
+                self->display_->SetChatMessage("assistant", custom_txt);
+                self->display_->ShowNotification(custom_txt, 3500);
+            } else if (self->display_ && mode && strcmp(mode, "system_info") == 0) {
+                self->display_->SetStatus("SmartHub Ready");
+            }
             cJSON_Delete(root);
         }
         return sendJson(req, "{\"success\":true}");
@@ -496,10 +539,18 @@ private:
 
     void StartSmartHubHttpServer() {
         if (httpd_ != nullptr) return;
+        size_t free_heap = esp_get_free_heap_size();
+        ESP_LOGI(TAG, "Free heap before SmartHub HTTP: %u bytes", (unsigned)free_heap);
+        if (free_heap < 24000) {
+            ESP_LOGW(TAG, "Heap ketat (%u B), skip HTTP agar XiaoZhi lancar", (unsigned)free_heap);
+            return;
+        }
         httpd_config_t config = HTTPD_DEFAULT_CONFIG();
         config.server_port = 80;
-        config.max_uri_handlers = 10;
-        config.stack_size = 4096;
+        config.max_uri_handlers = 8;
+        config.max_open_sockets = 2;     // Hemat ~20KB RAM internal ESP32 biasa!
+        config.lru_purge_enable = true;
+        config.stack_size = 2560;
         if (httpd_start(&httpd_, &config) != ESP_OK) {
             ESP_LOGW(TAG, "SmartHub HTTP server failed to start");
             return;
